@@ -17,6 +17,14 @@
  *     graphics quality settings remain 100% stock),
  *   - uses DMAP page-table writes on FW >= 8.40 (or mdbg_copyin on older FW),
  *     verifies readback, shows PS5 notifications, writes a log, and exits.
+ *
+ * 1440p fork additions:
+ *   - output_1440p=1 patches the display-mode pick at 0x417c0f6 (the "4K" mode
+ *     the game chooses when sceVideoOutGetOutputStatus reports a 4K display)
+ *     from 3840x2160 to 2560x1440, so display buffers are created at 1440p.
+ *     TAA2U's internal scale is a fraction of that output size, so res_pct=0
+ *     in this mode means 100% = native 2560x1440 (TAA only, no upscale).
+ *   - fps=0 leaves the stock 30 FPS cap and fwTimer untouched.
  */
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -42,7 +50,7 @@
 #include <ps5/mdbg.h>
 #endif
 
-#define TOOL_VERSION "1.14"
+#define TOOL_VERSION "1.14-1440p.1"
 
 /* Process name shown by payload managers (PLDMGR lists names ending in .elf;
  * kernel keeps at most 19 chars). */
@@ -54,13 +62,19 @@ static const char *const WANT_TITLE_IDS[] = {
     "PPSA01547", "PPSA29660", "PPSA38500"
 };
 
-#define DEFAULT_FPS     60u
+/* fps: 0 = stock 30 FPS cap (no FPS/fwTimer patches), 30..120 = custom cap. */
+#define DEFAULT_FPS     0u
 #define MIN_FPS         30u
 #define MAX_FPS         120u
 
-/* Internal TAA2U render resolution percentage of output (stock PS5 = 67% / 1440p).
- * 0 = stock (untouched), 25..100 = custom percent (default 50 = 1080p on 4K; <50 experimental). */
-#define DEFAULT_RES_PCT 50u
+/* Output resolution: 1 = 2560x1440 display buffers instead of 3840x2160 (base PS5),
+ * 0 = stock. */
+#define DEFAULT_OUT_1440P 1u
+
+/* Internal TAA2U render resolution percentage of output (stock PS5 = 67% of 4K = 1440p).
+ * 0 = stock (untouched) with 4K output, or native 100% with output_1440p=1;
+ * 25..100 = custom percent of the output size. */
+#define DEFAULT_RES_PCT 0u
 #define MIN_RES_PCT     25u
 #define MAX_RES_PCT     100u
 
@@ -95,6 +109,17 @@ static const char *const WANT_TITLE_IDS[] = {
  *   0x62e6bc5: overrides preset scale lookup with custom float32 -> jmp 0x62e6c07 (11 bytes) */
 #define PSSR_RVA  0x62e6bc5u
 #define PSSR_LEN  11u
+
+/* Display mode pick after sceVideoOutGetOutputStatus (in the videoout init function 0x417c020):
+ *   0x417c0f6: mov eax, 0xf00      (5 bytes, 4K width)
+ *   0x417c0fb: mov r14d, 0x780     (6 bytes, 1080p width, untouched)
+ *   0x417c101: mov ecx, 0x870      (5 bytes, 4K height)
+ * patched as one 16-byte site: 0xf00 -> 0xa00, 0x870 -> 0x5a0. */
+#define OUTRES_RVA 0x417c0f6u
+#define OUTRES_LEN 16u
+
+/* uint32_t screen width/height applied from settings (0 until display setup runs). */
+#define G_SCREEN_W_RVA 0xe7bba84u
 
 /* Live globals polled by SetFlipRate & fwTimer: */
 #define G_TARGET_FRAMETIME_US_RVA 0xe3be220u /* uint32_t: 1000000 / fps */
@@ -162,6 +187,15 @@ static const uint8_t RT_REFL_CTX[64] = {
     0x6c,0xdf,0xff,0xff,0x80,0x3d,0xc7,0x20,0xf5,0x09,0x00,0x75,0x0d,0xf6,0x05,0xca
 };
 
+/* 64 bytes of the clean GTAVI eboot around the display mode pick
+ * (0x417c0f6, site at +32, len 16): */
+static const uint8_t OUTRES_CTX[64] = {
+    0xc5,0xf8,0xc6,0xc0,0xe1,0xc4,0xc1,0x78,0x13,0x86,0x74,0x02,0x00,0x00,0xc5,0xfa,
+    0x10,0x45,0x94,0xc4,0xc1,0x7a,0x11,0x86,0x7c,0x02,0x00,0x00,0x83,0x7d,0xa0,0x02,
+    0xb8,0x00,0x0f,0x00,0x00,0x41,0xbe,0x80,0x07,0x00,0x00,0xb9,0x70,0x08,0x00,0x00,
+    0x41,0xba,0x38,0x04,0x00,0x00,0x44,0x0f,0x44,0xf0,0x44,0x0f,0x44,0xd1,0x48,0x8b
+};
+
 #ifndef LOG_DIR
 #define LOG_DIR "/data/gtavi-unlockfps"
 #endif
@@ -208,6 +242,14 @@ static uint32_t g_target_fps = DEFAULT_FPS;
 static uint32_t g_res_pct = DEFAULT_RES_PCT;
 static uint32_t g_rt_refl = DEFAULT_RT_REFL;
 static uint32_t g_daemon = DEFAULT_DAEMON;
+static uint32_t g_out_1440p = DEFAULT_OUT_1440P;
+
+/* TAA2U scale actually written: res_pct=0 means native when output is 1440p. */
+static uint32_t effective_res_pct(void) {
+    if (g_out_1440p && g_res_pct == 0)
+        return 100u;
+    return g_res_pct;
+}
 
 static unsigned long elapsed_ms(void) {
     struct timespec t;
@@ -287,27 +329,33 @@ static void load_settings(void) {
     int saw_res_pct = 0;
     int saw_rt_refl = 0;
     int saw_daemon = 0;
+    int saw_out = 0;
     FILE *f;
 
     g_target_fps = DEFAULT_FPS;
     g_res_pct = DEFAULT_RES_PCT;
     g_rt_refl = DEFAULT_RT_REFL;
     g_daemon = DEFAULT_DAEMON;
+    g_out_1440p = DEFAULT_OUT_1440P;
 
     f = fopen(CONF_PATH, "r");
     if (!f) {
         f = fopen(CONF_PATH, "w");
         if (f) {
-            fprintf(f, "# GTAVI Unlock FPS runtime patcher settings\n"
-                       "# fps: target FPS cap (30..120). Default: 60.\n"
-                       "# res_pct: TAA2U internal render resolution %% of 4K output (stock PS5 = 67%% / 1440p):\n"
-                       "#   0 = stock, 50 = 1080p (default), 25..49 = experimental (33 = ~720p)\n"
+            fprintf(f, "# GTAVI Unlock FPS runtime patcher settings (1440p fork)\n"
+                       "# fps: 0 = stock 30 FPS cap (default), 30..120 = custom FPS cap.\n"
+                       "# output_1440p: 1 = 2560x1440 output instead of 4K (default, base PS5), 0 = stock 4K.\n"
+                       "# res_pct: TAA2U internal render resolution %% of the output size:\n"
+                       "#   0 = native 1440p when output_1440p=1, stock (67%% of 4K) when output_1440p=0;\n"
+                       "#   25..100 = custom percent of the output.\n"
                        "# rt_reflections: 1 = stock ON (default), 0 = OFF (experimental, may glitch ocean water)\n"
                        "# daemon: 0 = one-shot (default), 1 = stay in background and re-patch on game restarts\n"
                        "fps=%u\n"
+                       "output_1440p=%u\n"
                        "res_pct=%u\n"
                        "rt_reflections=%u\n"
-                       "daemon=%u\n", DEFAULT_FPS, DEFAULT_RES_PCT, DEFAULT_RT_REFL, DEFAULT_DAEMON);
+                       "daemon=%u\n", DEFAULT_FPS, DEFAULT_OUT_1440P, DEFAULT_RES_PCT,
+                       DEFAULT_RT_REFL, DEFAULT_DAEMON);
             fclose(f);
             logmsg("INFO", "wrote default settings to %s", CONF_PATH);
         }
@@ -320,10 +368,17 @@ static void load_settings(void) {
             continue;
         v = atoi(eq + 1);
         if (!strncmp(line, "fps", 3)) {
-            if (v >= (int)MIN_FPS && v <= (int)MAX_FPS) {
+            if (v == 0 || (v >= (int)MIN_FPS && v <= (int)MAX_FPS)) {
                 g_target_fps = (uint32_t)v;
             } else {
-                logmsg("WARN", "ignoring fps=%d (must be %u..%u)", v, MIN_FPS, MAX_FPS);
+                logmsg("WARN", "ignoring fps=%d (must be 0 or %u..%u)", v, MIN_FPS, MAX_FPS);
+            }
+        } else if (!strncmp(line, "output_1440p", 12)) {
+            saw_out = 1;
+            if (v == 0 || v == 1) {
+                g_out_1440p = (uint32_t)v;
+            } else {
+                logmsg("WARN", "ignoring output_1440p=%d (must be 0 or 1)", v);
             }
         } else if (!strncmp(line, "res_pct", 7)) {
             saw_res_pct = 1;
@@ -351,11 +406,16 @@ static void load_settings(void) {
     }
     fclose(f);
 
-    if (!saw_res_pct || !saw_rt_refl || !saw_daemon) {
+    if (!saw_res_pct || !saw_rt_refl || !saw_daemon || !saw_out) {
         f = fopen(CONF_PATH, "a");
         if (f) {
+            if (!saw_out) {
+                fprintf(f, "# output_1440p: 1 = 2560x1440 output instead of 4K (base PS5), 0 = stock 4K\n"
+                           "output_1440p=%u\n", DEFAULT_OUT_1440P);
+                logmsg("INFO", "appended default output_1440p=%u to %s", DEFAULT_OUT_1440P, CONF_PATH);
+            }
             if (!saw_res_pct) {
-                fprintf(f, "# res_pct: TAA2U internal resolution %% (0=stock, 50=1080p, 25..49=experimental)\n"
+                fprintf(f, "# res_pct: TAA2U internal resolution %% of output (0=native/stock, 25..100=custom)\n"
                            "res_pct=%u\n", DEFAULT_RES_PCT);
                 logmsg("INFO", "appended default res_pct=%u to %s", DEFAULT_RES_PCT, CONF_PATH);
             }
@@ -644,6 +704,7 @@ struct patch_bundle {
     struct patch_site taa2u;
     struct patch_site pssr;
     struct patch_site rt_refl;
+    struct patch_site outres;
 };
 
 static void build_patches(struct patch_bundle *b) {
@@ -695,13 +756,13 @@ static void build_patches(struct patch_bundle *b) {
     b->taa2u.rva = TAA2U_RVA;
     b->taa2u.len = TAA2U_LEN;
     b->taa2u.ctx = TAA2U_CTX;
-    if (g_res_pct > 0) {
+    if (effective_res_pct() > 0) {
         static const uint8_t store_ret[13] = {
             0x89,0x87,0x90,0x00,0x00,0x00,
             0x89,0x87,0x94,0x00,0x00,0x00,
             0xc3
         };
-        float scale_f = (float)g_res_pct / 100.0f;
+        float scale_f = (float)effective_res_pct() / 100.0f;
         b->taa2u.patch[0] = 0xb8;
         put32le(b->taa2u.patch + 1, float_bits(scale_f));
         memcpy(b->taa2u.patch + 5, store_ret, sizeof(store_ret));
@@ -715,9 +776,9 @@ static void build_patches(struct patch_bundle *b) {
     b->pssr.rva = PSSR_RVA;
     b->pssr.len = PSSR_LEN;
     b->pssr.ctx = PSSR_CTX;
-    if (g_res_pct > 0) {
+    if (effective_res_pct() > 0) {
         static const uint8_t movd_jmp[6] = { 0xc5,0xf9,0x6e,0xc0,0xeb,0x37 };
-        float scale_f = (float)g_res_pct / 100.0f;
+        float scale_f = (float)effective_res_pct() / 100.0f;
         b->pssr.patch[0] = 0xb8;
         put32le(b->pssr.patch + 1, float_bits(scale_f));
         memcpy(b->pssr.patch + 5, movd_jmp, sizeof(movd_jmp));
@@ -737,6 +798,23 @@ static void build_patches(struct patch_bundle *b) {
     b->rt_refl.patch[3] = 0x90;
     b->rt_refl.patch[4] = 0x90;
     b->rt_refl.patch[5] = 0x90;
+
+    /* Display mode pick (0x417c0f6, 16B), only the two 4K immediates change:
+     *   b8 00 0a 00 00       mov eax, 2560
+     *   41 be 80 07 00 00    mov r14d, 1920   (stock)
+     *   b9 a0 05 00 00       mov ecx, 1440 */
+    {
+        static const uint8_t outres_patch[OUTRES_LEN] = {
+            0xb8,0x00,0x0a,0x00,0x00,
+            0x41,0xbe,0x80,0x07,0x00,0x00,
+            0xb9,0xa0,0x05,0x00,0x00
+        };
+        b->outres.name = "output_1440p";
+        b->outres.rva = OUTRES_RVA;
+        b->outres.len = OUTRES_LEN;
+        b->outres.ctx = OUTRES_CTX;
+        memcpy(b->outres.patch, outres_patch, OUTRES_LEN);
+    }
 }
 
 static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_open,
@@ -745,6 +823,7 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     int already1 = 0, already2 = 0, already_ts = 0, already_ts2 = 0;
     int taa2u_applied = 0, taa2u_alr = 0;
     int rt_refl_applied = 0, rt_refl_alr = 0;
+    int out_applied = 0, out_alr = 0, out_late = 0;
     unsigned long found_ms = elapsed_ms();
     int match;
 
@@ -764,8 +843,34 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
     logmsg("OK", "GTAVI verified: %s pid %u base 0x%llx", titleid, pid,
            (unsigned long long)base);
 
-    /* Patch TAA2U::Update() & PSSR::GetRenderDimensions() first so they beat render target creation */
-    if (g_res_pct > 0) {
+    /* Output resolution goes first: the display mode is picked once, early in boot. */
+    if (g_out_1440p) {
+        uint8_t wbuf[4];
+        uint32_t cur_w = 0;
+        if (!proc_read(pid, base + G_SCREEN_W_RVA, wbuf, 4))
+            cur_w = (uint32_t)wbuf[0] | ((uint32_t)wbuf[1] << 8) |
+                    ((uint32_t)wbuf[2] << 16) | ((uint32_t)wbuf[3] << 24);
+        if (verify_site(pid, base, &b->outres) == 1) {
+            if (!apply_site(pid, base, &b->outres, &out_alr))
+                out_applied = 1;
+            else
+                logmsg("WARN", "1440p output write failed; continuing");
+        } else {
+            logmsg("WARN", "1440p output context mismatch; continuing");
+        }
+        /* Width is 0 until the game applies its display settings; a 4K value means
+         * the display was already set up before we got here. */
+        if (out_applied && !out_alr && cur_w != 0 && cur_w != 2560u) {
+            out_late = 1;
+            logmsg("WARN", "screen width was already %u before patching; 1440p output "
+                   "may only apply after restarting GTAVI with the payload loaded first", cur_w);
+        } else {
+            logmsg("INFO", "screen width before patching: %u", cur_w);
+        }
+    }
+
+    /* Patch TAA2U::Update() & PSSR::GetRenderDimensions() next so they beat render target creation */
+    if (effective_res_pct() > 0) {
         int pssr_alr = 0;
         if (verify_site(pid, base, &b->taa2u) == 1) {
             if (!apply_site(pid, base, &b->taa2u, &taa2u_alr))
@@ -783,24 +888,28 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         }
     }
 
-    if (apply_site(pid, base, &b->fps[0], &already1) ||
-        apply_site(pid, base, &b->fps[1], &already2)) {
-        notify("write failed. Restart GTAVI and check %s", LOG_PATH);
-        return EXIT_WRITE_FAIL;
-    }
+    if (g_target_fps) {
+        if (apply_site(pid, base, &b->fps[0], &already1) ||
+            apply_site(pid, base, &b->fps[1], &already2)) {
+            notify("write failed. Restart GTAVI and check %s", LOG_PATH);
+            return EXIT_WRITE_FAIL;
+        }
 
-    if (verify_site(pid, base, &b->timestep) == 1) {
-        if (apply_site(pid, base, &b->timestep, &already_ts))
-            logmsg("WARN", "fwTimer floor code patch failed; relying on RAM write");
-    } else {
-        logmsg("WARN", "fwTimer floor context mismatch");
-    }
+        if (verify_site(pid, base, &b->timestep) == 1) {
+            if (apply_site(pid, base, &b->timestep, &already_ts))
+                logmsg("WARN", "fwTimer floor code patch failed; relying on RAM write");
+        } else {
+            logmsg("WARN", "fwTimer floor context mismatch");
+        }
 
-    if (verify_site(pid, base, &b->timestep2) == 1) {
-        if (apply_site(pid, base, &b->timestep2, &already_ts2))
-            logmsg("WARN", "fwTimer floor2 patch failed");
+        if (verify_site(pid, base, &b->timestep2) == 1) {
+            if (apply_site(pid, base, &b->timestep2, &already_ts2))
+                logmsg("WARN", "fwTimer floor2 patch failed");
+        } else {
+            logmsg("WARN", "fwTimer floor2 context mismatch");
+        }
     } else {
-        logmsg("WARN", "fwTimer floor2 context mismatch");
+        logmsg("INFO", "fps=0: keeping stock 30 FPS cap and fwTimer");
     }
 
     if (!g_rt_refl) {
@@ -814,19 +923,30 @@ static int patch_gtavi_session(uint32_t pid, const char *titleid, int already_op
         }
     }
 
-    update_live_globals(pid, base);
+    if (g_target_fps)
+        update_live_globals(pid, base);
     logmsg("OK", "all patches applied in %lu ms", elapsed_ms() - found_ms);
 
-    if (already1 && already2 && (!g_res_pct || taa2u_alr) &&
-        (g_rt_refl || rt_refl_alr)) {
-        notify("already active (Res %u%%%s).",
-               g_res_pct, rt_refl_alr ? ", RT Refl OFF" : "");
-    } else if (taa2u_applied) {
-        notify("FPS Unlocked, Res %u%%%s",
-               g_res_pct, rt_refl_applied ? ", RT Refl OFF" : "");
-    } else {
-        notify("FPS Unlocked%s",
-               rt_refl_applied ? ", RT Refl OFF" : "");
+    {
+        char fps_s[24], res_s[40];
+        uint32_t pct = effective_res_pct();
+        uint32_t ow = out_applied ? 2560u : 3840u, oh = out_applied ? 1440u : 2160u;
+        if (g_target_fps)
+            snprintf(fps_s, sizeof(fps_s), "FPS cap %u", g_target_fps);
+        else
+            snprintf(fps_s, sizeof(fps_s), "FPS stock");
+        if (pct && taa2u_applied)
+            snprintf(res_s, sizeof(res_s), "internal %ux%u",
+                     ow * pct / 100u, oh * pct / 100u);
+        else
+            snprintf(res_s, sizeof(res_s), "internal stock");
+        notify("%s%s, %s, %s%s%s",
+               (already1 || !g_target_fps) && (taa2u_alr || !pct) && (out_alr || !g_out_1440p)
+                   ? "already active: " : "",
+               out_applied ? "Output 1440p" : (g_out_1440p ? "Output 1440p FAILED" : "Output stock"),
+               res_s, fps_s,
+               (rt_refl_applied || rt_refl_alr) ? ", RT Refl OFF" : "",
+               out_late ? ". Started late: restart GTAVI if still 4K" : "");
     }
 
     return EXIT_OK;
@@ -852,8 +972,9 @@ int main(void) {
     }
     log_open();
     load_settings();
-    logmsg("INFO", "gtavi-unlockfps v%s started (fps=%u, res_pct=%u%%, rt_reflections=%u, daemon=%u)",
-           TOOL_VERSION, g_target_fps, g_res_pct, g_rt_refl, g_daemon);
+    logmsg("INFO", "gtavi-unlockfps v%s started (fps=%u, output_1440p=%u, res_pct=%u%% [effective %u%%], "
+           "rt_reflections=%u, daemon=%u)",
+           TOOL_VERSION, g_target_fps, g_out_1440p, g_res_pct, effective_res_pct(), g_rt_refl, g_daemon);
 #ifndef HOST_TEST
     logmsg("INFO", "console firmware %x.%02x", kernel_get_fw_version() >> 24,
            (kernel_get_fw_version() >> 16) & 0xff);
@@ -861,21 +982,13 @@ int main(void) {
 
     build_patches(&patches);
 
-    if (g_daemon) {
-        if (g_res_pct > 0)
-            notify("ready (Res %u%%%s, daemon). Waiting for GTAVI.",
-                   g_res_pct, g_rt_refl ? "" : ", RT Refl OFF");
-        else
-            notify("ready (Res stock%s, daemon). Waiting for GTAVI.",
-                   g_rt_refl ? "" : ", RT Refl OFF");
-    } else {
-        if (g_res_pct > 0)
-            notify("ready (Res %u%%%s). Start GTAVI within 10 min.",
-                   g_res_pct, g_rt_refl ? "" : ", RT Refl OFF");
-        else
-            notify("ready (Res stock%s). Start GTAVI within 10 min.",
-                   g_rt_refl ? "" : ", RT Refl OFF");
-    }
+    notify("ready (%s, Res %u%%, %s%s%s). %s",
+           g_out_1440p ? "Output 1440p" : "Output stock",
+           effective_res_pct() ? effective_res_pct() : 67u,
+           g_target_fps ? "FPS unlocked" : "FPS stock",
+           g_rt_refl ? "" : ", RT Refl OFF",
+           g_daemon ? ", daemon" : "",
+           g_daemon ? "Waiting for GTAVI." : "Start GTAVI within 10 min.");
 
     for (poll = 0; g_daemon || poll < WAIT_POLLS; poll++) {
         uint32_t pid = 0;
@@ -929,8 +1042,9 @@ int main(void) {
             if (!first_session) {
                 load_settings();
                 build_patches(&patches);
-                logmsg("INFO", "reloaded settings for new launch (fps=%u, res_pct=%u%%, rt_reflections=%u, daemon=%u)",
-                       g_target_fps, g_res_pct, g_rt_refl, g_daemon);
+                logmsg("INFO", "reloaded settings for new launch (fps=%u, output_1440p=%u, res_pct=%u%%, "
+                       "rt_reflections=%u, daemon=%u)",
+                       g_target_fps, g_out_1440p, g_res_pct, g_rt_refl, g_daemon);
             }
             rc = patch_gtavi_session(pid, titleid, first_session && poll == 0, &patches);
             first_session = 0;

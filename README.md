@@ -2,6 +2,16 @@
 
 A lightweight `.elf` runtime payload for jailbroken **PlayStation 5** & **PS5 Pro** consoles that unlocks the 30 FPS cap, fixes delta-time game speed above 30 FPS, and lets you customize the internal render resolution scale (`TAA2U` on base PS5, **PSSR** on PS5 Pro) in *Grand Theft Auto VI* directly in memory—without modifying any game files on disk or degrading graphics quality presets.
 
+## 1440p output fork (experimental, base PS5)
+
+This fork adds a native **2560×1440 output** mode for 1440p monitors. Instead of rendering at 1440p, upscaling to 4K with TAA2U and letting the console scale back down to 1440p, the game creates its display buffers at 1440p and renders at 1440p with TAA only.
+
+* `output_1440p=1` patches the game's display-mode pick (`0x417c0f6`): the mode it uses when the PS5 reports a 4K display changes from 3840×2160 to 2560×1440.
+* With `output_1440p=1`, `res_pct=0` means native (TAA2U scale 1.0 → 2560×1440 internal). Other values are a percentage of the 1440p output.
+* `fps=0` keeps the stock 30 FPS cap and timing untouched.
+
+Defaults in this fork: `fps=0`, `output_1440p=1`, `res_pct=0`. Set the PS5 video output to 1440p, and load the payload **before** starting the game, because the display mode is picked early in the boot. Untested on PS5 Pro (PSSR expects 4K output).
+
 ## Requirements
 
 * Jailbroken PlayStation 5 or PS5 Pro
